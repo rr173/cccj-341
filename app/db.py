@@ -1,0 +1,153 @@
+"""SQLite persistence.
+
+Design notes
+------------
+* A sheet has immutable *versions*.  Re-calibration always appends a new
+  version; existing versions are never edited in place.
+* Evidence records bind to one immutable sheet version and store the local
+  geometry exactly as supplied.
+* A publication is a snapshot: it stores both evidence geometries, both sheet
+  version ids, the comparison parameters and the verdict computed at publish
+  time.  A later sheet version therefore cannot silently change what a
+  published citation says.  ``GET /publications/{id}/status`` re-evaluates the
+  snapshot against the *current* versions and reports drift explicitly.
+* All numeric columns that are used for exact decisions are TEXT holding
+  rational strings such as ``-7/3``.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS features (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    description TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS sheets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS sheet_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sheet_id INTEGER NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    note TEXT,
+    triangles_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (sheet_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    feature_id INTEGER NOT NULL REFERENCES features(id) ON DELETE CASCADE,
+    sheet_id INTEGER NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+    sheet_version_id INTEGER NOT NULL REFERENCES sheet_versions(id),
+    label TEXT,
+    vertices_json TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS publications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    feature_id INTEGER NOT NULL REFERENCES features(id) ON DELETE CASCADE,
+    evidence_a INTEGER NOT NULL REFERENCES evidence(id),
+    evidence_b INTEGER NOT NULL REFERENCES evidence(id),
+    sheet_a_version_id INTEGER NOT NULL REFERENCES sheet_versions(id),
+    sheet_b_version_id INTEGER NOT NULL REFERENCES sheet_versions(id),
+    a_vertices_json TEXT NOT NULL,
+    a_params_json TEXT NOT NULL,
+    b_vertices_json TEXT NOT NULL,
+    b_params_json TEXT NOT NULL,
+    interval_a_json TEXT NOT NULL,
+    interval_b_json TEXT NOT NULL,
+    tolerance TEXT NOT NULL,
+    orientation_requested TEXT NOT NULL,
+    orientation_selected TEXT,
+    agreed INTEGER NOT NULL,
+    result_json TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS publication_claims (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    publication_id INTEGER NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
+    evidence_id INTEGER NOT NULL REFERENCES evidence(id),
+    UNIQUE (publication_id, evidence_id)
+);
+"""
+
+
+def connect(path: str | Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), isolation_level=None, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 10000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = FULL")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def get_sheet(conn: sqlite3.Connection, sheet_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM sheets WHERE id = ?", (sheet_id,)).fetchone()
+
+
+def get_versions(conn: sqlite3.Connection, sheet_id: int) -> list[sqlite3.Row]:
+    return list(conn.execute(
+        "SELECT * FROM sheet_versions WHERE sheet_id = ? ORDER BY version",
+        (sheet_id,),
+    ))
+
+
+def current_version(conn: sqlite3.Connection, sheet_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM sheet_versions WHERE sheet_id = ? ORDER BY version DESC LIMIT 1",
+        (sheet_id,),
+    ).fetchone()
+
+
+def get_version(conn: sqlite3.Connection, version_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM sheet_versions WHERE id = ?", (version_id,)).fetchone()
+
+
+def get_evidence(conn: sqlite3.Connection, evidence_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM evidence WHERE id = ?", (evidence_id,)).fetchone()
+
+
+def get_publication(conn: sqlite3.Connection, pub_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM publications WHERE id = ?", (pub_id,)).fetchone()
+
+
+def dumps(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+def loads(text: str) -> Any:
+    return json.loads(text)
