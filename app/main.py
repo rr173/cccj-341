@@ -17,8 +17,9 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import db, service
+from . import db, exhibition_service as exh, service
 from .exact import jsonable
+from .exhibition_models import AuthorizationCreate, ExhibitionApplicationCreate
 from .models import (
     CompareRequest,
     EvidenceCreate,
@@ -296,6 +297,97 @@ def create_app(db_path: str | None = None) -> FastAPI:
         publication_id: int, conn: sqlite3.Connection = Depends(get_conn)
     ) -> dict:
         return jsonable(service.publication_status(conn, publication_id, detail=True))
+
+    # -------------------------------------------------------- authorizations
+    @app.post("/authorizations", status_code=201)
+    def create_authorization(
+        body: AuthorizationCreate, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        return jsonable(exh.create_authorization(
+            conn, body.holder, body.citation_ids, body.venues,
+            body.valid_from, body.valid_until, body.quota,
+        ))
+
+    @app.get("/authorizations")
+    def list_authorizations(
+        include_withdrawn: bool = Query(True),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ) -> list[dict]:
+        with db.read_transaction(conn):
+            return jsonable(exh.list_authorizations(conn, include_withdrawn))
+
+    @app.get("/authorizations/{authorization_id}")
+    def get_authorization(
+        authorization_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        with db.read_transaction(conn):
+            return jsonable(exh.authorization_view(conn, authorization_id))
+
+    @app.post("/authorizations/{authorization_id}/withdraw")
+    def withdraw_authorization(
+        authorization_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        return jsonable(exh.withdraw_authorization(conn, authorization_id))
+
+    # ------------------------------------------------------ exhibition apps
+    @app.post("/exhibitions/applications", status_code=201)
+    def create_exhibition_application(
+        body: ExhibitionApplicationCreate, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        return jsonable(exh.create_application(
+            conn, body.venue, body.start_date, body.end_date,
+            body.citation_ids, body.note,
+        ))
+
+    @app.get("/exhibitions/applications")
+    def list_exhibition_applications(
+        status: str | None = Query(
+            None, pattern="^(issuable|waitlist|revoked|issued)$"
+        ),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ) -> list[dict]:
+        with db.read_transaction(conn):
+            return jsonable(exh.list_applications(conn, status))
+
+    @app.get("/exhibitions/applications/{application_id}")
+    def get_exhibition_application(
+        application_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        with db.read_transaction(conn):
+            return jsonable(exh.application_view(conn, application_id))
+
+    @app.post("/exhibitions/applications/{application_id}/revoke")
+    def revoke_exhibition_application(
+        application_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        return jsonable(exh.revoke_application(conn, application_id))
+
+    @app.post("/exhibitions/applications/{application_id}/issue")
+    def issue_exhibition(
+        application_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> JSONResponse:
+        view, already = exh.issue_application(conn, application_id)
+        return JSONResponse(status_code=200 if already else 201, content=jsonable(view))
+
+    # ------------------------------------------------------------- issuances
+    @app.get("/exhibitions/issuances")
+    def list_issuances(conn: sqlite3.Connection = Depends(get_conn)) -> list[dict]:
+        with db.read_transaction(conn):
+            return jsonable(exh.list_issuances(conn))
+
+    @app.get("/exhibitions/issuances/by-credential/{credential_no}")
+    def get_issuance_by_credential(
+        credential_no: str, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        with db.read_transaction(conn):
+            return jsonable(exh.credential_view(conn, credential_no))
+
+    @app.get("/exhibitions/issuances/{issuance_id}")
+    def get_issuance(
+        issuance_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        with db.read_transaction(conn):
+            return jsonable(exh.issuance_view(conn, issuance_id))
 
     return app
 

@@ -67,6 +67,102 @@ the same snapshot against each sheet's *current* version and reports
 refuses a disagreeing pair unless the caller explicitly passes
 `acknowledge_disagreement=true`.
 
+## Exhibition authorization issuing
+
+Several museums run a joint exhibition by citing this archive's published
+citations.  The service records right-holder grants, saves unsent exhibition
+applications as *issuable* (可签发) or *waitlist* (候补), and issues stable
+licence credentials.  Map images are never handled.
+
+**Grants.** `POST /authorizations` records a right-holder grant naming the
+citation ids it may display, the venues it applies to, a half-open validity
+window `[valid_from, valid_until)` and a positive integer `quota`: the number
+of citation-days it may cover simultaneously.  `POST
+/authorizations/{id}/withdraw` withdraws a grant.  Withdrawal is a flag, never
+a delete: issued records keep the original grant snapshot and its historical
+quota occupancy, and a withdrawn grant can never cover a new issue or pending
+application.
+
+**Calendar semantics.** Exhibition runs and grant windows are both half-open:
+the start day is counted, the end day is not.  Each citation of an exhibition
+must be covered by **one single grant** over the whole run (the venue must
+match and the grant window must contain the run).  Each displayed day consumes
+one quota slot of that grant; non-overlapping runs reuse the same slots because
+occupancy is counted per calendar day.  Repeated citations inside one
+application or grant, and empty/invalid date ranges, are rejected with `422`.
+
+**Retention in acceptance order.** Saved applications are re-decided from the
+current facts whenever a grant is entered/withdrawn or an application is
+revoked/issued.  Pending applications are walked by id; an application is
+*issuable* exactly when it and every earlier retained application can be
+jointly satisfied against active grants and fixed issued occupancy.  A
+waitlist application is skipped and never blocks later applications.
+Pending applications may freely swap grants between them; every issued
+allocation is fixed forever and cannot be reassigned.
+
+**Issuing.** `POST /exhibitions/applications/{id}/issue` only accepts an
+application currently evaluated as issuable.  The chosen assignment must leave
+every other issuable application still fully satisfiable.  Among the safe
+assignments, entries are ordered by citation id and the numeric-
+lexicographically smallest sequence of grant ids is taken.  The issue is one
+atomic write transaction: a failure rolls back completely, leaving no half
+catalogue and no quota usage.  Re-issuing an already-issued application is
+idempotent (`200` with the original credential; a new issue returns `201`).
+The credential carries a stable number `EXH-000001`, …, and queries return the
+venue, run, citations (each resolved at the publication's own bound sheet
+versions) and the exact grant used per citation.
+
+**Concurrency.** Every mutation runs in `BEGIN IMMEDIATE`, so concurrent grant
+changes, revocations and issues always correspond to one complete serialization
+order.  Application queries distinguish four states: `issuable`/可签发,
+`waitlist`/候补, `revoked`/撤销 and `issued`/已签发.
+
+### Exhibition API
+
+```
+POST   /authorizations                                   enter a grant
+GET    /authorizations, /authorizations/{id}
+POST   /authorizations/{id}/withdraw                     withdraw (idempotent)
+
+POST   /exhibitions/applications                         save an application
+GET    /exhibitions/applications?status=issuable|waitlist|revoked|issued
+GET    /exhibitions/applications/{id}
+POST   /exhibitions/applications/{id}/revoke
+POST   /exhibitions/applications/{id}/issue              issue (or retry)
+
+GET    /exhibitions/issuances
+GET    /exhibitions/issuances/{id}
+GET    /exhibitions/issuances/by-credential/{credential_no}
+```
+
+### Entering a grant and saving an application
+
+```json
+POST /authorizations
+{
+  "holder": "city archive",
+  "citation_ids": [1, 2],
+  "venues": ["north museum"],
+  "valid_from": "2026-05-01",
+  "valid_until": "2026-06-01",
+  "quota": 3
+}
+
+POST /exhibitions/applications
+{
+  "venue": "north museum",
+  "start_date": "2026-05-01",
+  "end_date": "2026-05-11",
+  "citation_ids": [1, 2],
+  "note": "joint spring show"
+}
+```
+
+The application response immediately reports `status` (`issuable` or
+`waitlist`) with the Chinese label in `status_text`.  An issued credential's
+`entries` are ordered by citation id; each entry embeds the immutable
+publication snapshot and the grant (including its current withdrawal flag).
+
 ## Run
 
 ```bash
@@ -96,6 +192,18 @@ POST   /features/{id}/compare?basis=published|current
 POST   /features/{id}/publications?acknowledge_disagreement=bool
 GET    /publications, /publications/{id}
 GET    /publications/{id}/status                 re-check against current versions
+
+POST   /authorizations                           enter right-holder grant
+GET    /authorizations, /authorizations/{id}
+POST   /authorizations/{id}/withdraw
+
+POST   /exhibitions/applications                 save application (issuable/waitlist)
+GET    /exhibitions/applications, /exhibitions/applications/{id}
+POST   /exhibitions/applications/{id}/revoke
+POST   /exhibitions/applications/{id}/issue      issue licence / idempotent retry
+
+GET    /exhibitions/issuances, /exhibitions/issuances/{id}
+GET    /exhibitions/issuances/by-credential/{credential_no}
 ```
 
 ### Registering a sheet

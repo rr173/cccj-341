@@ -89,11 +89,70 @@ CREATE TABLE IF NOT EXISTS publication_claims (
     evidence_id INTEGER NOT NULL REFERENCES evidence(id),
     UNIQUE (publication_id, evidence_id)
 );
+
+-- Right-holder grants.  A grant never disappears: withdrawal flips a flag so
+-- that issued allocations keep pointing at the original grant and its quota
+-- stays occupied for its whole recorded history.
+CREATE TABLE IF NOT EXISTS authorizations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    holder TEXT,
+    citation_ids_json TEXT NOT NULL,
+    venues_json TEXT NOT NULL,
+    valid_from TEXT NOT NULL,
+    valid_until TEXT NOT NULL,
+    quota INTEGER NOT NULL CHECK (quota >= 1),
+    withdrawn INTEGER NOT NULL DEFAULT 0,
+    withdrawn_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- A saved exhibition application.  ``status`` only tracks the lifecycle of
+-- the request itself; issuable/waitlist is derived from current grants and
+-- re-decided whenever facts change.
+CREATE TABLE IF NOT EXISTS exhibition_applications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    venue TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    citation_ids_json TEXT NOT NULL,
+    note TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    revoked_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- An issued licence: a stable credential over an immutable snapshot of the
+-- application facts and the exact grants that cover each citation.
+CREATE TABLE IF NOT EXISTS exhibition_issuances (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id INTEGER NOT NULL REFERENCES exhibition_applications(id),
+    credential_no TEXT UNIQUE,
+    venue TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS exhibition_issuance_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    issuance_id INTEGER NOT NULL REFERENCES exhibition_issuances(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    citation_id INTEGER NOT NULL REFERENCES publications(id),
+    authorization_id INTEGER NOT NULL REFERENCES authorizations(id),
+    authorization_holder TEXT,
+    authorization_quota INTEGER NOT NULL,
+    valid_from TEXT NOT NULL,
+    valid_until TEXT NOT NULL,
+    UNIQUE (issuance_id, citation_id)
+);
 """
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path), isolation_level=None, timeout=10)
+    # check_same_thread=False is safe because every request opens its own
+    # connection; WAL plus BEGIN IMMEDIATE still serializes writers.
+    conn = sqlite3.connect(str(path), isolation_level=None, timeout=10,
+                           check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 10000")
@@ -106,6 +165,19 @@ def connect(path: str | Path) -> sqlite3.Connection:
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+@contextmanager
+def read_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """A single deferred read: one consistent snapshot for the whole view."""
+    conn.execute("BEGIN")
     try:
         yield conn
     except Exception:
