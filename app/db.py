@@ -145,6 +145,53 @@ CREATE TABLE IF NOT EXISTS exhibition_issuance_entries (
     valid_until TEXT NOT NULL,
     UNIQUE (issuance_id, citation_id)
 );
+
+-- Geographic protection orders.  An order is a closed axis-aligned rectangle
+-- with non-zero area.  Orders are never deleted: lifting one flips ``active``
+-- so that links already issued keep their historical protection binding.
+CREATE TABLE IF NOT EXISTS protection_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    x_min TEXT NOT NULL,
+    y_min TEXT NOT NULL,
+    x_max TEXT NOT NULL,
+    y_max TEXT NOT NULL,
+    note TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- A public collection excerpt link.  ``token`` is the unguessable capability
+-- carried in the URL; it survives restarts because it lives only here.
+CREATE TABLE IF NOT EXISTS collection_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL UNIQUE,
+    note TEXT,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    disabled_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS collection_link_citations (
+    link_id INTEGER NOT NULL REFERENCES collection_links(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    citation_id INTEGER NOT NULL REFERENCES publications(id),
+    PRIMARY KEY (link_id, citation_id)
+);
+
+-- The frozen protection binding of one link: every order that was effective
+-- at creation or became effective while the link existed.  Rectangle values
+-- are copied so later changes to the order cannot expand an old link.
+CREATE TABLE IF NOT EXISTS collection_link_rects (
+    link_id INTEGER NOT NULL REFERENCES collection_links(id) ON DELETE CASCADE,
+    order_id INTEGER NOT NULL REFERENCES protection_orders(id),
+    x_min TEXT NOT NULL,
+    y_min TEXT NOT NULL,
+    x_max TEXT NOT NULL,
+    y_max TEXT NOT NULL,
+    bound_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (link_id, order_id)
+);
 """
 
 

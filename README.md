@@ -2,7 +2,8 @@
 
 A FastAPI + SQLite service for registering triangulated historical map-sheet
 versions, mapping annotations into confirmed public coordinates, comparing
-evidence for the same feature, and publishing immutable citations.
+evidence for the same feature, publishing immutable citations, and sharing
+public excerpts guarded by geographic protection orders.
 
 Pixel/image processing is out of scope: this service only consumes registration
 geometry and annotation coordinates.
@@ -163,11 +164,122 @@ The application response immediately reports `status` (`issuable` or
 `entries` are ordered by citation id; each entry embeds the immutable
 publication snapshot and the grant (including its current withdrawal flag).
 
+## Public collection excerpt links
+
+Archivists can share published citations with the public through an
+unguessable, restart-stable *collection link*. Some stretches of a citation can
+only be consulted inside the archive; geographic **protection orders** mask
+them.
+
+**Creating a link.** `POST /collection-links` takes a non-empty list of
+citation ids (each at most once). Every citation must have been judged
+consistent at publication time (`agreed = true`); a citation stored with
+`acknowledge_disagreement=true` is refused with `422 citation_not_agreed`. The
+response carries a 256-bit random `token`, its public `url`
+(`/public/excerpts/{token}`), and the ids of the protection orders bound to it.
+The token is only stored in SQLite, so it keeps working after a restart.
+
+**Protection orders.** `POST /protection-orders` takes two diagonal `corners`
+of a closed axis-aligned rectangle with non-zero area (normalised to
+`x_min/y_min/x_max/y_max`, exact rational strings). `POST
+/protection-orders/{id}/revoke` lifts an order (a flag, never a delete).
+
+**What a link keeps.** A link binds every order effective when it was created,
+and every later order that becomes effective while it exists. The rectangle is
+copied into the link's binding. Therefore:
+
+* a later protection order permanently shrinks every existing link, even if
+  nobody opened the link while the order was in force;
+* lifting an order only affects links created afterwards — an existing link
+  never regains a fragment;
+* with overlapping orders, lifting one leaves the other one's rectangle
+  protecting exactly the same progress.
+
+**Excerpt semantics.** Each citation is evaluated from its own publication
+snapshot: both evidence geometries, both bound sheet versions, both comparison
+intervals and the direction selected at publication. At common progress
+`s ∈ [0, 1]` the two public points are
+`A(a0 + s(a1-a0))` and `B(b0 + s(b1-b0))` (reversed for `reverse`). Progress
+is suppressed whenever **either** point lies in **any** bound closed rectangle,
+boundary included. Re-calibration of a sheet never changes these historical
+coordinates.
+
+The response for each citation is the set of maximal positive-length
+intervals that survive. Each interval reports `s_start`/`s_end`,
+`start_included`/`end_included`, the limiting public coordinate of each
+evidence at both ends (`start_coordinate`/`end_coordinate`, useful when an end
+is open because a rectangle cuts there), and both common coordinate
+trajectories (`a_trajectory`/`b_trajectory`) as affine pieces. A rectangle that
+merely touches a single point — even one corner — still severs the progress:
+the two sides are never rejoined by a bridging segment. If everything is
+masked, the citation's excerpt is `{"intervals": []}`. All coordinates and
+parameters are exact rational strings.
+
+**Concurrency.** Creating links, entering/lifting orders, disabling links and
+public reads each run in one SQLite transaction (`BEGIN IMMEDIATE` for writes,
+one deferred snapshot for the public read). Every operation observes one
+complete serialization order, and a request that starts after a disablement or
+a new order never obtains the old content.
+
+### Public access mode
+
+Set `ARCHIVE_ACCESS=public` to expose only the excerpt route to anonymous
+callers. All other routes — raw sheet mapping, evidence, comparison,
+publication snapshots, collection-link administration, protection orders and
+exhibition issuances/credentials — answer `401 archivist_required` unless the
+request carries `Authorization: Bearer $ARCHIVE_STAFF_TOKEN`. The archivist
+surface therefore stays available to staff while the public can only reach
+excerpts through a valid token. `GET /health` stays open. The staff records,
+raw collection and original APIs remain available to archivists.
+
+### Collection link API
+
+```
+POST   /protection-orders                 enter a protection order (two diagonal corners)
+GET    /protection-orders, /protection-orders/{id}
+POST   /protection-orders/{id}/revoke     lift an order (affects only later links)
+
+POST   /collection-links                  create a public excerpt link
+GET    /collection-links, /collection-links/{id}
+POST   /collection-links/{id}/disable     disable a whole link
+
+GET    /public/excerpts/{token}           public read: citation ids + excerpts
+```
+
+```
+POST /protection-orders
+{"corners": [[1, 1], ["3/2", "3/2"]]}
+
+POST /collection-links
+{"citation_ids": [1, 2]}
+→ 201 {"link_id": 1, "token": "…", "url": "/public/excerpts/…",
+        "citation_ids": [1, 2], "bound_order_ids": [1], "disabled": false, …}
+
+GET /public/excerpts/{token}
+→ {"citations": [
+     {"citation_id": 1,
+      "excerpt": {"intervals": [
+        {"index": 0, "s_start": "0", "s_end": "1/2",
+         "start_included": true, "end_included": false,
+         "start_coordinate": {"a": ["0","0"], "b": ["0","0"]},
+         "end_coordinate":   {"a": ["1","1"], "b": ["1","1"]},
+         "a_trajectory": [{"s_start": "0", "s_end": "1/2",
+                           "start": ["0","0"], "end": ["1","1"],
+                           "start_included": true, "end_included": false}],
+         "b_trajectory": [ … ]},
+        {"index": 1, "s_start": "3/4", "s_end": "1", …}]}}]}
+```
+
+A disabled link answers `410 link_disabled`; an unknown token answers
+`404 link_not_found`.
+
 ## Run
 
 ```bash
 python3 -m uvicorn app.main:app --reload
 # ARCHIVE_DB=/path/to/archive.db to choose the SQLite file
+# ARCHIVE_ACCESS=public            to serve only excerpt links anonymously
+# ARCHIVE_STAFF_TOKEN=…            archivist bearer token for public mode
 ```
 
 Tests: `python3 -m pytest -q` (uses an isolated temporary database per test).
@@ -204,6 +316,14 @@ POST   /exhibitions/applications/{id}/issue      issue licence / idempotent retr
 
 GET    /exhibitions/issuances, /exhibitions/issuances/{id}
 GET    /exhibitions/issuances/by-credential/{credential_no}
+
+POST   /protection-orders                        enter a geographic protection order
+GET    /protection-orders, /protection-orders/{id}
+POST   /protection-orders/{id}/revoke            lift (future links only)
+POST   /collection-links                         create an unguessable excerpt link
+GET    /collection-links, /collection-links/{id}
+POST   /collection-links/{id}/disable            disable a whole link
+GET    /public/excerpts/{token}                  public excerpt read
 ```
 
 ### Registering a sheet

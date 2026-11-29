@@ -133,3 +133,34 @@ class CompareRequest(StrictModel):
 
 class PublishRequest(CompareRequest):
     note: str | None = Field(default=None, max_length=2000)
+
+
+class ProtectionOrderCreate(StrictModel):
+    """A closed axis-aligned rectangle, given by two diagonal corners."""
+
+    corners: list[ExactPoint]
+    note: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("corners")
+    @classmethod
+    def _two_corners(cls, value: list[tuple[Fraction, Fraction]]) -> list[tuple[Fraction, Fraction]]:
+        if len(value) != 2:
+            raise ValueError("a protection order requires exactly two diagonal corners")
+        (x1, y1), (x2, y2) = value
+        if x1 == x2 or y1 == y2:
+            raise ValueError(
+                "the two diagonal corners must span a non-zero axis-aligned area"
+            )
+        return value
+
+
+class CollectionLinkCreate(StrictModel):
+    citation_ids: list[int] = Field(min_length=1)
+    note: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("citation_ids")
+    @classmethod
+    def _positive(cls, value: list[int]) -> list[int]:
+        if any(cid <= 0 for cid in value):
+            raise ValueError("citation ids must be positive")
+        return value

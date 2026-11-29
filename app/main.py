@@ -17,34 +17,62 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import db, exhibition_service as exh, service
+from . import collection_service as collection, db, exhibition_service as exh, service
 from .exact import jsonable
 from .exhibition_models import AuthorizationCreate, ExhibitionApplicationCreate
 from .models import (
+    CollectionLinkCreate,
     CompareRequest,
     EvidenceCreate,
     FeatureCreate,
     MapRequest,
+    ProtectionOrderCreate,
     PublishRequest,
     SheetCreate,
     SheetRevision,
 )
 
 DEFAULT_DB = environ.get("ARCHIVE_DB", str(Path("archive.db")))
+# When set to "public" the archive staff surface is closed to anonymous
+# callers: only excerpt links may be read without archivist credentials.
+ACCESS_MODE = environ.get("ARCHIVE_ACCESS", "staff").strip().lower()
+PUBLIC_PATH_PREFIX = "/public/"
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
+def _is_archivist(request: Request) -> bool:
+    """Archivist credential check for public access mode.
+
+    ``ARCHIVE_STAFF_TOKEN`` is the shared archivist bearer token.  An archive
+    without that token in public mode simply has no anonymous staff surface.
+    """
+    expected = environ.get("ARCHIVE_STAFF_TOKEN", "")
+    if not expected:
+        return False
+    header = request.headers.get("authorization", "")
+    if not header.lower().startswith("bearer "):
+        return False
+    import hmac
+
+    return hmac.compare_digest(header[7:].strip(), expected)
+
+
+def create_app(db_path: str | None = None, access_mode: str | None = None) -> FastAPI:
     path = db_path or DEFAULT_DB
+    mode = (access_mode or ACCESS_MODE).strip().lower()
+    if mode not in ("staff", "public"):
+        raise ValueError("access_mode must be 'staff' or 'public'")
     app = FastAPI(
         title="Map sheet annotation archive",
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "Registration of triangulated map sheet versions, exact mapping of "
-            "annotations into the public plane, evidence comparison and immutable "
-            "publication citations."
+            "annotations into the public plane, evidence comparison, immutable "
+            "publication citations, and public collection excerpt links guarded "
+            "by geographic protection orders."
         ),
     )
     app.state.db_path = path
+    app.state.access_mode = mode
 
     @asynccontextmanager
     async def lifespan(app_: FastAPI):
@@ -82,6 +110,35 @@ def create_app(db_path: str | None = None) -> FastAPI:
             status_code=422,
             content=jsonable({"error": "validation_error", "detail": errors}),
         )
+
+    # ------------------------------------------------------ access boundary
+    @app.middleware("http")
+    async def _public_access_boundary(request: Request, call_next):
+        """In public mode, only the excerpt surface is anonymous.
+
+        Everything else — raw sheet mapping, evidence, comparison, publication
+        snapshots and exhibition credentials — requires archivist credentials.
+        The check runs before routing, so it also covers unknown paths and
+        does not depend on which router registered them.
+        """
+        if request.app.state.access_mode == "public":
+            path = request.url.path
+            if (
+                path != "/health"
+                and not path.startswith(PUBLIC_PATH_PREFIX)
+                and not _is_archivist(request)
+            ):
+                return JSONResponse(
+                    status_code=401,
+                    content=jsonable({
+                        "error": "archivist_required",
+                        "detail": (
+                            "this archive is in public access mode; only collection "
+                            "excerpt links are anonymously readable"
+                        ),
+                    }),
+                )
+        return await call_next(request)
 
     # ---------------------------------------------------------------- health
     @app.get("/health")
@@ -388,6 +445,69 @@ def create_app(db_path: str | None = None) -> FastAPI:
     ) -> dict:
         with db.read_transaction(conn):
             return jsonable(exh.issuance_view(conn, issuance_id))
+
+    # ----------------------------------------------------- protection orders
+    @app.post("/protection-orders", status_code=201)
+    def create_protection_order(
+        body: ProtectionOrderCreate, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        return jsonable(collection.create_protection_order(conn, body.corners, body.note))
+
+    @app.get("/protection-orders")
+    def list_protection_orders(
+        include_revoked: bool = Query(True),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ) -> list[dict]:
+        with db.read_transaction(conn):
+            return jsonable(collection.list_protection_orders(conn, include_revoked))
+
+    @app.get("/protection-orders/{order_id}")
+    def get_protection_order(
+        order_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        with db.read_transaction(conn):
+            return jsonable(collection.order_view(conn, order_id))
+
+    @app.post("/protection-orders/{order_id}/revoke")
+    def revoke_protection_order(
+        order_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        return jsonable(collection.revoke_protection_order(conn, order_id))
+
+    # ------------------------------------------------------ collection links
+    @app.post("/collection-links", status_code=201)
+    def create_collection_link(
+        body: CollectionLinkCreate, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        return jsonable(collection.create_link(conn, body.citation_ids, body.note))
+
+    @app.get("/collection-links")
+    def list_collection_links(
+        include_disabled: bool = Query(True),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ) -> list[dict]:
+        with db.read_transaction(conn):
+            return jsonable(collection.list_links(conn, include_disabled))
+
+    @app.get("/collection-links/{link_id}")
+    def get_collection_link(
+        link_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        with db.read_transaction(conn):
+            return jsonable(collection.link_view(conn, link_id))
+
+    @app.post("/collection-links/{link_id}/disable")
+    def disable_collection_link(
+        link_id: int, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        return jsonable(collection.disable_link(conn, link_id))
+
+    # ---------------------------------------------------- public excerpt read
+    @app.get("/public/excerpts/{token}")
+    def get_public_excerpt(
+        token: str, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        return jsonable(collection.public_excerpt(conn, token))
 
     return app
 
