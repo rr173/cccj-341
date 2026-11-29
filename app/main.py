@@ -18,6 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import collection_service as collection, db, exhibition_service as exh, service
+from . import funds_routes
 from .exact import jsonable
 from .exhibition_models import AuthorizationCreate, ExhibitionApplicationCreate
 from .models import (
@@ -508,6 +509,9 @@ def create_app(db_path: str | None = None, access_mode: str | None = None) -> Fa
         token: str, conn: sqlite3.Connection = Depends(get_conn)
     ) -> dict:
         return jsonable(collection.public_excerpt(conn, token))
+
+    # ------------------------------------------------------- exhibition funds
+    app.include_router(funds_routes.router)
 
     return app
 

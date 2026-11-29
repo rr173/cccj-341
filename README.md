@@ -273,6 +273,118 @@ GET /public/excerpts/{token}
 A disabled link answers `410 link_disabled`; an unknown token answers
 `404 link_not_found`.
 
+## Exhibition funds ledger
+
+A joint season can arrive as **one bank transfer covering several
+exhibitions**.  Finance needs to split that money between the shows, and after
+the bank recalls a transfer needs to see which exhibitions owe money and which
+fees were cancelled.
+
+All money is an **integer number of fen (分)**; a fractional or non-positive
+amount is rejected with `422`.
+
+**Accounts.** `POST /funds/accounts` opens the *single* account of an
+already-issued exhibition credential (`credential_no`).  The venue is copied
+from the issuance — money never crosses venues.  Re-opening the same
+credential returns the existing account (`200`).
+
+**Receipts.** `POST /funds/receipts` registers a bank receipt with a unique
+`receipt_no`, a positive `amount` and the `initial_credential_no` it was
+credited to.  The receipt's amount is attributed to that exhibition in full.
+`GET /funds/receipts/{no}` shows the receipt's live `distribution` across
+accounts — the parts always sum back to its amount.
+
+**Transfers.** `POST /funds/transfers` moves part of one receipt between two
+exhibitions of the same venue, named by their credentials
+(`from_credential_no`/`to_credential_no`).  Transfers may be chained: money
+already moved can be moved again.  Two limits apply and both answer `409`:
+
+* `amount` may not exceed the receipt's current attribution to the source
+  exhibition (`transfer_exceeds_attribution`);
+* `amount` may not exceed the *source* exhibition's available amount
+  (`transfer_exceeds_available`).
+
+**Available amount (可用额).** `receipts_total − paid_total − reserved_total`
+on the account.  Reversed receipts no longer count.  `arrears` (欠款) is the
+uncovered part of paid fees.
+
+**Fees.** `POST /funds/fees` reserves a fee for its **full** amount and needs
+that much available money (`409 insufficient_available`).  A reservation is
+then either:
+* paid — `POST /funds/fees/{no}/pay` (idempotent, `200`); the amount becomes
+  `paid` and is kept forever;
+* cancelled — `POST /funds/fees/{no}/cancel`; the hold is released.  A paid
+  fee cannot be cancelled (`409 fee_already_paid`).
+
+Fee rows are never deleted: amount, `reserved_at`, `paid_at`, `cancelled_at`,
+`cancel_reason` and `cancelled_receipt_no` stay queryable.  Status values are
+`reserved`/`paid`/`cancelled` with Chinese labels `待付`/`已付`/`取消`.
+
+**Reversal (冲正).** `POST /funds/receipts/{no}/reverse` reverses the whole
+receipt exactly once.  Every exhibition currently holding part of it loses
+its attribution, **even where the money was already paid to a supplier**.
+Paid fees stay with their exhibition and may therefore produce arrears.
+If an affected exhibition's post-reversal balance after paid fees is below
+its outstanding reservations, **all** of that exhibition's reservations are
+cancelled and stamped `cancelled_receipt_no = <receipt>`
+(`cancel_reason = "receipt_reversed"`).  A cancelled reservation can never be
+paid afterwards (`409 fee_cancelled`).  A later receipt may cover the arrears;
+cancelled reservations stay queryable.  A repeated reversal returns the frozen
+original outcome (`200`) and deducts nothing more.
+
+**Idempotency.** Re-sending the same content under the same `receipt_no`,
+`transfer_no` or `fee_no` returns the original result (`200`); the same number
+with different content is rejected (`409 *_conflict`).  Failed operations leave
+accounts, fees and receipt distributions untouched.
+
+**Concurrency.** Every mutation runs in one `BEGIN IMMEDIATE` transaction, so
+concurrent requests correspond to one serialization order.  If a reversal
+commits first, a transfer funded by that receipt can no longer land and a fee
+it cancelled can no longer be paid.  State lives in SQLite, so everything is
+still queryable after a restart; opening accounts still goes through the
+existing credential/issuance rules.
+
+### Funds API
+
+```
+POST   /funds/accounts                          open the account of a credential
+GET    /funds/accounts, /funds/accounts/{credential}
+GET    /funds/accounts/{credential}/ledger      balance + receipts/transfers/fees
+POST   /funds/receipts                          record a bank receipt
+GET    /funds/receipts, /funds/receipts/{no}    distribution across exhibitions
+POST   /funds/receipts/{no}/reverse             reverse the whole receipt (once)
+POST   /funds/transfers                         move part of a receipt (same venue)
+GET    /funds/transfers/{no}
+POST   /funds/fees                              reserve a fee (full amount)
+GET    /funds/fees?credential_no=&status=
+GET    /funds/fees/{no}
+POST   /funds/fees/{no}/pay                     confirm payment
+POST   /funds/fees/{no}/cancel                  release the reservation
+```
+
+```json
+POST /funds/accounts {"credential_no": "EXH-000001"}
+POST /funds/receipts
+{"receipt_no": "BANK-77", "amount": 150000, "initial_credential_no": "EXH-000001"}
+POST /funds/transfers
+{"transfer_no": "TR-1", "receipt_no": "BANK-77",
+ "from_credential_no": "EXH-000001", "to_credential_no": "EXH-000002",
+ "amount": 50000}
+POST /funds/fees
+{"fee_no": "FEE-1", "credential_no": "EXH-000002", "amount": 20000}
+
+GET /funds/accounts/EXH-000002
+→ {"credential_no": "EXH-000002", "venue": "north museum",
+   "receipts_total": 50000, "paid_total": 0, "reserved_total": 20000,
+   "available": 30000, "balance_after_paid": 50000, "arrears": 0}
+
+GET /funds/receipts/BANK-77
+→ {"receipt_no": "BANK-77", "amount": 150000, "reversed": false,
+   "distribution": [
+     {"credential_no": "EXH-000001", "amount": 100000},
+     {"credential_no": "EXH-000002", "amount": 50000}], …}
+```
+
 ## Run
 
 ```bash
@@ -324,6 +436,19 @@ POST   /collection-links                         create an unguessable excerpt l
 GET    /collection-links, /collection-links/{id}
 POST   /collection-links/{id}/disable            disable a whole link
 GET    /public/excerpts/{token}                  public excerpt read
+
+POST   /funds/accounts                          open an exhibition funds account
+GET    /funds/accounts, /funds/accounts/{credential}
+GET    /funds/accounts/{credential}/ledger
+POST   /funds/receipts                          record a bank receipt
+GET    /funds/receipts, /funds/receipts/{no}
+POST   /funds/receipts/{no}/reverse             reverse a receipt (once)
+POST   /funds/transfers                         re-allocate a receipt
+GET    /funds/transfers/{no}
+POST   /funds/fees                              reserve a fee
+GET    /funds/fees, /funds/fees/{no}
+POST   /funds/fees/{no}/pay
+POST   /funds/fees/{no}/cancel
 ```
 
 ### Registering a sheet

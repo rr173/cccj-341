@@ -192,6 +192,77 @@ CREATE TABLE IF NOT EXISTS collection_link_rects (
     bound_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     PRIMARY KEY (link_id, order_id)
 );
+
+-- ------------------------------------------------------------------------
+-- Exhibition funds ledger.  All money is an integer number of fen (分).
+-- ------------------------------------------------------------------------
+
+-- One account per issued exhibition credential.  The venue is copied from
+-- the issuance: money never leaves the exhibition's venue.
+CREATE TABLE IF NOT EXISTS funds_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    issuance_id INTEGER NOT NULL UNIQUE REFERENCES exhibition_issuances(id),
+    credential_no TEXT NOT NULL UNIQUE,
+    venue TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- A bank receipt (到账).  ``amount`` is credited in full to the initial
+-- exhibition; transfers move portions between accounts of the same venue.
+-- A receipt may be reversed once as a whole; the reversal result snapshot is
+-- frozen in ``reversal_json`` so repeated reversals return the original
+-- outcome and deduct nothing further.
+CREATE TABLE IF NOT EXISTS fund_receipts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_no TEXT NOT NULL UNIQUE,
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    venue TEXT NOT NULL,
+    initial_account_id INTEGER NOT NULL REFERENCES funds_accounts(id),
+    reversed INTEGER NOT NULL DEFAULT 0,
+    reversed_at TEXT,
+    reversal_json TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- How much of each receipt is currently attributed to each account.  A
+-- transfer decrements the source row and increments the destination row;
+-- reversal zeroes every row of the reversed receipt.  Rows are never deleted
+-- so the receipt's processing history stays inspectable.
+CREATE TABLE IF NOT EXISTS fund_attributions (
+    receipt_id INTEGER NOT NULL REFERENCES fund_receipts(id),
+    account_id INTEGER NOT NULL REFERENCES funds_accounts(id),
+    amount INTEGER NOT NULL CHECK (amount >= 0),
+    PRIMARY KEY (receipt_id, account_id)
+);
+
+-- One re-allocation of a receipt between two exhibitions of the same venue.
+CREATE TABLE IF NOT EXISTS fund_transfers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    transfer_no TEXT NOT NULL UNIQUE,
+    receipt_id INTEGER NOT NULL REFERENCES fund_receipts(id),
+    from_account_id INTEGER NOT NULL REFERENCES funds_accounts(id),
+    to_account_id INTEGER NOT NULL REFERENCES funds_accounts(id),
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- A fee application.  A reservation holds its full amount; confirming turns
+-- it into a paid fee; cancelling releases the hold.  Rows are never deleted:
+-- amount, timestamps and the cause of cancellation stay queryable.
+CREATE TABLE IF NOT EXISTS fund_fees (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fee_no TEXT NOT NULL UNIQUE,
+    account_id INTEGER NOT NULL REFERENCES funds_accounts(id),
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    status TEXT NOT NULL CHECK (status IN ('reserved', 'paid', 'cancelled')),
+    reserved_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    paid_at TEXT,
+    cancelled_at TEXT,
+    cancel_reason TEXT,
+    cancelled_receipt_no TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
 """
 
 
